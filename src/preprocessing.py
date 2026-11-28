@@ -6,14 +6,16 @@ data to predict. Everything learned (imputation, encoding, scaling) is in `build
 """
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (makes IterativeImputer importable)
 from sklearn.pipeline import Pipeline
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import (
-    OneHotEncoder, OrdinalEncoder, TargetEncoder, StandardScaler, MinMaxScaler, RobustScaler,
+    FunctionTransformer, OneHotEncoder, OrdinalEncoder, TargetEncoder, StandardScaler, MinMaxScaler, RobustScaler,
 )
 from category_encoders import CountEncoder
 
@@ -124,6 +126,88 @@ _NUMERIC_IMPUTERS = {
 }
 
 
+class QuantileClipper(TransformerMixin, BaseEstimator):
+    """Clips every column to its `lower`..`upper` quantiles, learned on the training rows (NaN kept)."""
+
+    def __init__(self, lower: float = 0.01, upper: float = 0.99):
+        self.lower = lower
+        self.upper = upper
+
+    def fit(self, X, y=None):
+        X = np.asarray(X, dtype=float)
+        self.low_ = np.nanquantile(X, self.lower, axis=0)
+        self.high_ = np.nanquantile(X, self.upper, axis=0)
+        self.n_features_in_ = X.shape[1]
+        return self
+
+    def transform(self, X):
+        return np.clip(np.asarray(X, dtype=float), self.low_, self.high_)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(input_features, dtype=object)
+
+
+def _log1p_columns(X, idx):
+    out = np.array(X, dtype=float)
+    out[:, idx] = np.log1p(out[:, idx])
+    return out
+
+
+class AnomalyScore(TransformerMixin, BaseEstimator):
+    """
+    Appends one column, `anomaly_score`, to the preprocessed features: how unusual each row is
+    compared with the training rows (higher = more unusual). `method` is "isolation_forest"
+    (s(x): about 0.5 for ordinary rows, close to 1 for anomalies) or "lof" (Local Outlier Factor,
+    about 1 for ordinary rows; `n_neighbors` must exceed the largest group of identical rows).
+    The detector is fitted on the training rows only, so it runs unchanged in CV and in predict.py.
+    """
+
+    def __init__(self, method: str = "isolation_forest", n_neighbors: int = 20, random_state=None):
+        self.method = method
+        self.n_neighbors = n_neighbors
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        self.detector_ = _make_detector(self.method, self.n_neighbors, self.random_state).fit(X)
+        self.n_features_in_ = np.asarray(X).shape[1]
+        return self
+
+    def fit_transform(self, X, y=None):
+        """LOF scores its own training rows without counting each row as its own neighbour."""
+        self.fit(X)
+        if self.method == "lof":
+            return np.column_stack([X, -self.detector_.negative_outlier_factor_])
+        return self.transform(X)
+
+    def transform(self, X):
+        return np.column_stack([X, -self.detector_.score_samples(X)])
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = [f"x{i}" for i in range(self.n_features_in_)]
+        return np.append(np.asarray(input_features, dtype=object), "anomaly_score")
+
+
+def _make_detector(method: str, n_neighbors: int, random_state):
+    if method == "isolation_forest":
+        return IsolationForest(random_state=random_state)
+    if method == "lof":
+        return LocalOutlierFactor(n_neighbors=n_neighbors, novelty=True)
+    raise ValueError(f"Unknown anomaly method: {method}. Options: isolation_forest, lof")
+
+
+def drop_anomalies(X, y, method: str = "isolation_forest", fraction: float = 0.02,
+                   n_neighbors: int = 20, random_state=None):
+    """
+    Training rows only (used as an imblearn sampler, so it acts during fit and never on validation
+    rows or new people): removes the `fraction` most anomalous rows.
+    """
+    detector = _make_detector(method, n_neighbors, random_state).fit(X)
+    score = (-detector.negative_outlier_factor_ if method == "lof" else -detector.score_samples(X))
+    keep = score <= np.quantile(score, 1 - fraction)
+    return X[keep], np.asarray(y)[keep]
+
+
 def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
     """
     Unfitted ColumnTransformer: numeric columns scaled then imputed (scaled first so distance-based
@@ -137,7 +221,16 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
     if numeric_strategy not in _NUMERIC_IMPUTERS:
         raise ValueError(f"Unknown numeric_strategy: {numeric_strategy}. Options: {list(_NUMERIC_IMPUTERS)}")
 
-    numeric_pipeline = Pipeline([
+    numeric_steps = []
+    numeric_features = preprocessing_config["numeric_features"]
+    clip = preprocessing_config.get("clip") or {}
+    if clip.get("enabled", False):
+        numeric_steps.append(("clip", QuantileClipper(clip.get("lower", 0.01), clip.get("upper", 0.99))))
+    if preprocessing_config.get("log1p_counts", False):
+        count_idx = [i for i, c in enumerate(numeric_features) if c.endswith("_count")]
+        numeric_steps.append(("log1p", FunctionTransformer(_log1p_columns, kw_args={"idx": count_idx},
+                                                          feature_names_out="one-to-one")))
+    numeric_pipeline = Pipeline(numeric_steps + [
         ("scale", scaler),
         ("impute", _NUMERIC_IMPUTERS[numeric_strategy](imputation, preprocessing_config.get("random_state"))),
     ])
@@ -148,7 +241,7 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
     indicator_cols = [f"{c}_was_missing" for c in preprocessing_config.get("mnar_indicator_sources", [])]
 
     return ColumnTransformer([
-        ("numeric", numeric_pipeline, preprocessing_config["numeric_features"]),
+        ("numeric", numeric_pipeline, numeric_features),
         ("categorical", categorical_pipeline, preprocessing_config["categorical_features"]),
         ("indicators", "passthrough", indicator_cols),
     ])
