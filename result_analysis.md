@@ -14,6 +14,7 @@
 | 7 | Boosting + ROC-AUC | HistGradientBoosting | 0.728 ± 0.016 ROC-AUC (nested CV) |
 | 8 | XGBoost + feature selection | XGBoost, no selection | 0.728 ± 0.015 ROC-AUC (nested CV) |
 | 10 | Imputers | median kept | 0.721 ROC-AUC |
+| 11 | Outliers (Isolation Forest, LOF) | no outlier handling | 0.725 ± 0.012 ROC-AUC (nested CV, 10 trials) |
 
 ---
 
@@ -217,3 +218,56 @@ XGBoost (selection on, tuning off), same folds, four numeric imputers (ROC-AUC):
 | random forest | 0.721 ± 0.013 | 0.82 |
 
 **Takeaway:** no imputer beats median (differences ≤ 0.0003 AUC, far below fold noise). Median is kept: simplest and fastest.
+
+## Week 11 — Outliers
+
+XGBoost (feature selection on), same folds, ROC-AUC. Settings: an anomaly score appended as a feature (Isolation Forest, LOF), the most anomalous *training* rows dropped, columns capped at the 1st/99th percentile, `log1p` on the count columns. Tables saved in [`data/prerun/week11_tuned.csv`](data/prerun/week11_tuned.csv) and [`week11_untuned.csv`](data/prerun/week11_untuned.csv).
+
+### Are the unusual people the ones who reoffend?
+
+Top 5% by score on the development set (5,771 people, 45.1% reoffend):
+
+| Detector | Flagged | Reoffend (top 5%) | Reoffend (rest) | AUC of the score alone |
+|---|---:|---:|---:|---:|
+| Isolation Forest | 290 | 58.3% | 44.4% | 0.534 |
+| LOF (k=20) | 289 | 51.6% | 44.7% | 0.536 |
+
+### Tuned, nested CV (reduced: 10 Optuna trials per fold instead of 30)
+
+| Setting | ROC-AUC | PR-AUC | Balanced acc. | Diff vs None | Folds won | p |
+|---|---:|---:|---:|---:|---:|---:|
+| no outlier handling | **0.725 ± 0.012** | 0.688 | 0.671 | — | — | — |
+| score: Isolation Forest | 0.725 ± 0.013 | 0.688 | 0.670 | −0.0001 | 2/5 | 0.95 |
+| score: LOF k=20 | 0.725 ± 0.013 | 0.688 | 0.671 | −0.0002 | 1/5 | 0.76 |
+| score: LOF, k tuned (20–100) | 0.726 ± 0.013 | 0.690 | 0.670 | +0.0002 | 3/5 | 0.83 |
+| drop 2% (Isolation Forest) | 0.725 ± 0.013 | 0.687 | 0.670 | +0.0000 | 1/5 | 0.96 |
+| drop 5% (Isolation Forest) | 0.725 ± 0.014 | 0.689 | 0.669 | −0.0002 | 3/5 | 0.84 |
+| drop 2% (LOF) | 0.725 ± 0.013 | 0.689 | 0.670 | +0.0000 | 3/5 | 0.96 |
+| cap at 1st/99th percentile | 0.725 ± 0.012 | 0.687 | 0.671 | −0.0002 | 0/5 | 0.11 |
+| `log1p` on counts | 0.725 ± 0.012 | 0.688 | 0.671 | +0.0000 | 0/5 | 1.00 |
+
+Corrected paired t-tests against "None" (`test_train_ratio=1/4`). The tuned *k* was 63, 63, 21, 21, 22 in the five outer folds. The reduced trials explain 0.725 here vs 0.728 in Week 8 (30 trials, no anomaly step, selection off).
+
+### Default hyperparameters, 5-fold CV
+
+| Setting | ROC-AUC | Diff vs None | p |
+|---|---:|---:|---:|
+| no outlier handling | **0.721 ± 0.013** | — | — |
+| score: Isolation Forest | 0.714 ± 0.013 | −0.0069 | 0.27 |
+| score: LOF k=20 | 0.715 ± 0.017 | −0.0059 | 0.21 |
+| drop 2% (Isolation Forest) | 0.720 ± 0.012 | −0.0006 | 0.39 |
+| drop 5% (Isolation Forest) | 0.719 ± 0.014 | −0.0013 | 0.34 |
+| drop 2% (LOF) | 0.720 ± 0.012 | −0.0004 | 0.62 |
+| cap at 1st/99th percentile | 0.718 ± 0.013 | −0.0023 | 0.12 |
+| `log1p` on counts | 0.721 ± 0.013 | +0.0000 | 1.00 |
+
+### Findings
+
+- **Unusual people reoffend more, but the score is weak.** 58% vs 44% in the top 5%, yet the score alone has AUC 0.53.
+- **The score adds nothing once the model has `age` and `priors_count`.** Nested 0.725 with or without it. Untuned, it costs about 0.006–0.007 (p ≥ 0.21): an extra noisy column.
+- **Dropping or capping outliers does not help** (all |diff| ≤ 0.0023, p ≥ 0.11). The extreme people (30+ priors) are valid and the trees handle them.
+- **`log1p` is identical to no handling:** tree models only use the order of values.
+- **LOF *k*:** tuning *k* (20–100) moved nested CV by +0.0002 (p = 0.83). Untuned, *k* is fixed at 20, so that row equals "LOF k=20". *k* must exceed 14, the largest group of identical rows.
+- **Caveat:** nested runs use 10 trials per fold (30 would take several hours on 2 cores); the 0.001-level differences are far below the fold noise (std ≈ 0.013).
+
+**Takeaway:** outlier handling does not improve COMPAS (nested ROC-AUC 0.725 with and without); the step stays in the pipeline as an option, switched off (`anomaly.method: None`).
