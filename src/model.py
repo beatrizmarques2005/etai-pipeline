@@ -9,12 +9,14 @@ from sklearn.ensemble import (
 from sklearn.feature_selection import SelectorMixin
 from sklearn.linear_model import LogisticRegression
 from sklearn.naive_bayes import GaussianNB
+from imblearn import FunctionSampler
+from imblearn.pipeline import Pipeline as ImbPipeline
 from sklearn.pipeline import Pipeline
 from sklearn.random_projection import SparseRandomProjection
 from sklearn.tree import DecisionTreeClassifier
 from xgboost import XGBClassifier
 
-from src.preprocessing import build_preprocessor
+from src.preprocessing import AnomalyScore, build_preprocessor, drop_anomalies
 
 
 def adaboost(max_depth: int = 1, **params):
@@ -87,14 +89,27 @@ class VoteSelector(SelectorMixin, BaseEstimator):
 
 
 def build_pipeline(preprocessing_config: dict, model_config: dict, selection_config: dict = None,
-                   memory=None) -> Pipeline:
+                   memory=None, anomaly_config: dict = None):
     """
-    Preprocessing, optional feature selection and model as one Pipeline, so every learned step
-    is re-fit per fold. `memory` (a folder) caches the fitted prep/selection steps across trials.
+    Preprocessing, optional outlier handling (training-only dropping, then an anomaly-score column),
+    optional feature selection and model as one Pipeline, so every learned step is re-fit per fold.
+    `memory` (a folder) caches the fitted learned steps across trials.
     """
+    anomaly_config = anomaly_config or {}
     steps = [("prep", build_preprocessor(preprocessing_config))]
+    drop = anomaly_config.get("drop") or {}
+    if drop.get("method", "none") != "none":
+        steps.append(("drop_anomalies", FunctionSampler(func=drop_anomalies, kw_args={
+            "method": drop["method"], "fraction": drop.get("fraction", 0.02),
+            "n_neighbors": drop.get("n_neighbors", 20), "random_state": anomaly_config.get("random_state")})))
+    if anomaly_config.get("method", "none") != "none":
+        steps.append(("anomaly", AnomalyScore(method=anomaly_config["method"],
+                                              n_neighbors=anomaly_config.get("n_neighbors", 20),
+                                              random_state=anomaly_config.get("random_state"))))
     if selection_config and selection_config.get("enabled", False):
         steps.append(("select", VoteSelector(min_votes=selection_config.get("min_votes", 2),
                                              random_state=selection_config.get("random_state"))))
     steps.append(("model", build_model(model_config)))
-    return Pipeline(steps, memory=memory)
+    # imblearn's Pipeline is needed only for the sampler step; it behaves like sklearn's otherwise.
+    pipeline_class = ImbPipeline if any(name == "drop_anomalies" for name, _ in steps) else Pipeline
+    return pipeline_class(steps, memory=memory)
